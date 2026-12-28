@@ -4,7 +4,7 @@
     {
       "parameters": {
         "content": "## Setup & Credentials Guide\n\n1. **Apify API Credential:** On **Query OpenAPI Monitor on Apify**, create an **HTTP Header Auth** credential with:\n   - **Header Name:** `Authorization`\n   - **Value:** `Bearer YOUR_APIFY_API_TOKEN`\n2. **Watchlist Configuration:** Edit **Define Monitored OpenAPI Watchlist** (`actorId`: `pablovns~openapi-breaking-change-monitor`). Each item in `comparisons` supports:\n   - **Diff mode:** `baselineUrl` + `currentUrl` (or inline `baselineSpec` + `currentSpec` in JSON/YAML)\n   - **Snapshot mode:** only `currentUrl` + optional `previousSnapshotHash` (SHA-256) to detect drift incrementally\n3. **Downstream Channels:** Connect Slack, Email, Jira, or Linear to **Format Breaking-Change Alert**, and Postgres, Google Sheets, or Notion to **Log Clean API Contract Audit** to persist each `snapshotHash`.\n4. **Activate Schedule:** Toggle active for automated daily contract checks.\n\n*Zero hardcoded tokens, personal credential IDs, or tracking/affiliate links are included in this workflow.*",
-        "height": 420,
+        "height": 540,
         "width": 540
       },
       "id": "sticky-openapi-setup",
@@ -13,13 +13,13 @@
       "typeVersion": 1,
       "position": [
         180,
-        -40
+        -180
       ]
     },
     {
       "parameters": {
-        "content": "## Severity Classification & Alert Routing\n\n**Classify Contract Drift and Build Digest** inspects every dataset item returned by Apify (including failed fetches cleanly) and summarizes:\n- **CRITICAL / HIGH (`BREAKING`):** Removed endpoints or `2xx` statuses, new required params/body fields, tightened auth, removed response fields, incompatible type/enum/constraint changes\n- **MEDIUM (`DEPRECATION`):** Operations, parameters, or schema properties flagged `deprecated: true`\n- **LOW (`NON_BREAKING`):** New endpoints, optional fields/params, `info.version` bumps\n- **Snapshot SHA-256:** Captures `snapshotHash` + `changedFromPreviousHash` per API\n\n**Branch Logic (`breakingCount > 0 || deprecationCount > 0`):**\n- **True → Format Breaking-Change Alert:** Outputs Slack Markdown + plain-text Executive Digest containing `migrationHint` per change.\n- **False → Log Clean API Contract Audit:** Records timestamped audit evidence and latest `snapshotHashes` even when no breaking drift occurred.",
-        "height": 420,
+        "content": "## Severity Classification & Alert Routing\n\n**Classify Contract Drift and Build Digest** inspects every dataset item returned by Apify (including failed fetches cleanly) and summarizes:\n- **CRITICAL / HIGH (`BREAKING`):** Removed endpoints or `2xx` statuses, new required params/body fields, tightened auth, removed response fields, incompatible type/enum/constraint changes\n- **MEDIUM (`DEPRECATION`):** Operations, parameters, or schema properties flagged `deprecated: true`\n- **LOW (`NON_BREAKING`):** New endpoints, optional fields/params, `info.version` bumps\n- **Snapshot SHA-256 (`driftedCount`):** Captures `snapshotHash` + `changedFromPreviousHash` per API to catch incremental drift in Snapshot mode even without a baseline diff\n\n**Branch Logic (`breakingCount > 0 || deprecationCount > 0 || driftedCount > 0`):**\n- **True → Format Breaking-Change Alert:** Fires for both **Diff mode** (`breakingCount > 0` or `deprecationCount > 0`) and **Snapshot drift** (`driftedCount > 0`). Outputs Slack Markdown + plain-text Executive Digest containing `migrationHint` per change and latest `snapshotHashes`.\n- **False → Log Clean API Contract Audit:** Records timestamped audit evidence and latest `snapshotHashes` when no breaking change, deprecation, or snapshot hash drift occurred.",
+        "height": 540,
         "width": 540
       },
       "id": "sticky-openapi-routing",
@@ -28,7 +28,7 @@
       "typeVersion": 1,
       "position": [
         860,
-        -40
+        -180
       ]
     },
     {
@@ -110,7 +110,7 @@
     },
     {
       "parameters": {
-        "jsCode": "const rawItems = $input.all().flatMap((entry) => (Array.isArray(entry.json) ? entry.json : [entry.json])).filter((item) => item && typeof item === 'object' && Object.keys(item).length > 0);\n\nconst severityRank = {\n  NONE: 0,\n  LOW: 1,\n  MEDIUM: 2,\n  HIGH: 3,\n  CRITICAL: 4,\n};\n\nlet overallSeverity = 'NONE';\nlet breakingCount = 0;\nlet deprecationCount = 0;\nlet nonBreakingCount = 0;\nlet failedCount = 0;\nlet driftedCount = 0;\n\nconst snapshotHashes = [];\nconst plainLines = [];\nconst slackLines = [];\nconst failedApis = [];\n\nfor (const item of rawItems) {\n  const apiName = item.apiName || 'unnamed-api';\n  const success = item.success !== false;\n  const itemSeverity = typeof item.severity === 'string' ? item.severity.toUpperCase() : 'NONE';\n\n  if ((severityRank[itemSeverity] ?? 0) > (severityRank[overallSeverity] ?? 0)) {\n    overallSeverity = itemSeverity;\n  }\n\n  if (!success) {\n    failedCount += 1;\n    const errMsg = item.error || 'Unknown fetch or parse error';\n    failedApis.push({ apiName, error: errMsg });\n    plainLines.push(`- [ERROR] ${apiName}: ${errMsg} (not billed)`);\n    slackLines.push(`• *[ERROR] ${apiName}* — ${errMsg} _(not billed)_`);\n    continue;\n  }\n\n  const b = Number(item.breakingCount || 0);\n  const d = Number(item.deprecationCount || 0);\n  const nb = Number(item.nonBreakingCount || 0);\n  breakingCount += b;\n  deprecationCount += d;\n  nonBreakingCount += nb;\n  if (item.changedFromPreviousHash === true) {\n    driftedCount += 1;\n  }\n\n  const shortHash = typeof item.snapshotHash === 'string' ? item.snapshotHash.slice(0, 12) : 'n/a';\n  snapshotHashes.push({\n    apiName,\n    mode: item.mode || 'snapshot',\n    specFormat: item.specFormat || 'unknown',\n    snapshotHash: item.snapshotHash || null,\n    changedFromPreviousHash: item.changedFromPreviousHash ?? null,\n  });\n\n  const headerPlain = `- [${itemSeverity}] ${apiName} (${item.mode || 'snapshot'}, ${item.specFormat || 'spec'}, hash: ${shortHash}): ${item.summary || 'Checked'}`;\n  const headerSlack = `• *\\`${itemSeverity}\\` ${apiName}* (${item.mode || 'snapshot'} | \\`${shortHash}\\`) — ${item.summary || 'Checked'}`;\n  plainLines.push(headerPlain);\n  slackLines.push(headerSlack);\n\n  const changes = Array.isArray(item.changes) ? item.changes : [];\n  const highlighted = changes.filter((c) => c && (c.category === 'BREAKING' || c.category === 'DEPRECATION')).slice(0, 10);\n\n  for (const ch of highlighted) {\n    const prefix = ch.category === 'BREAKING' ? 'BREAKING' : 'DEPRECATION';\n    const hint = ch.migrationHint ? ` | Hint: ${ch.migrationHint}` : '';\n    plainLines.push(`    * ${prefix} [${ch.severity || 'HIGH'}] ${ch.method || ''} ${ch.path || ''} (${ch.changeType || 'CHANGE'} @ ${ch.location || 'root'})${hint}`);\n    slackLines.push(`    - _${prefix}_ *${ch.method || ''} ${ch.path || ''}* (\\`${ch.changeType || 'CHANGE'}\\`)${hint}`);\n  }\n\n  const remaining = changes.filter((c) => c && (c.category === 'BREAKING' || c.category === 'DEPRECATION')).length - highlighted.length;\n  if (remaining > 0) {\n    plainLines.push(`    * ...and ${remaining} more breaking/deprecation change(s).`);\n    slackLines.push(`    - _...and ${remaining} more breaking/deprecation change(s)._`);\n  }\n}\n\nconst checkedAt = rawItems.find((i) => i.checkedAt)?.checkedAt || new Date().toISOString();\nconst alertableCount = breakingCount + deprecationCount;\n\nconst executiveDigest = [\n  `OpenAPI Contract Drift Digest (${checkedAt})`,\n  `Overall Severity: ${overallSeverity} | APIs Checked: ${rawItems.length} | Drifted: ${driftedCount} | Failed: ${failedCount}`,\n  `Changes: BREAKING=${breakingCount}, DEPRECATION=${deprecationCount}, NON_BREAKING=${nonBreakingCount}`,\n  '',\n  ...(plainLines.length > 0 ? plainLines : ['- No API specifications returned for this run.']),\n].join('\\n');\n\nconst slackMarkdown = [\n  `*OpenAPI Contract Drift Digest* (${checkedAt})`,\n  `*Severity:* \\`${overallSeverity}\\` | *APIs:* ${rawItems.length} | *Breaking:* *${breakingCount}* | *Deprecations:* *${deprecationCount}* | *Non-breaking:* ${nonBreakingCount} | *Failed:* ${failedCount}`,\n  '',\n  ...(slackLines.length > 0 ? slackLines : ['• _No API specifications returned for this run._']),\n].join('\\n');\n\nreturn [\n  {\n    json: {\n      checkedAt,\n      totalApis: rawItems.length,\n      overallSeverity,\n      breakingCount,\n      deprecationCount,\n      nonBreakingCount,\n      failedCount,\n      driftedCount,\n      alertableCount,\n      hasActionableDrift: breakingCount > 0 || deprecationCount > 0,\n      snapshotHashes,\n      failedApis,\n      executiveDigest,\n      slackMarkdown,\n    },\n  },\n];"
+        "jsCode": "const rawItems = $input.all().flatMap((entry) => (Array.isArray(entry.json) ? entry.json : [entry.json])).filter((item) => item && typeof item === 'object' && Object.keys(item).length > 0);\n\nconst severityRank = {\n  NONE: 0,\n  LOW: 1,\n  MEDIUM: 2,\n  HIGH: 3,\n  CRITICAL: 4,\n};\n\nlet overallSeverity = 'NONE';\nlet breakingCount = 0;\nlet deprecationCount = 0;\nlet nonBreakingCount = 0;\nlet failedCount = 0;\nlet driftedCount = 0;\n\nconst snapshotHashes = [];\nconst plainLines = [];\nconst slackLines = [];\nconst failedApis = [];\n\nfor (const item of rawItems) {\n  const apiName = item.apiName || 'unnamed-api';\n  const success = item.success !== false;\n  const itemSeverity = typeof item.severity === 'string' ? item.severity.toUpperCase() : 'NONE';\n\n  if ((severityRank[itemSeverity] ?? 0) > (severityRank[overallSeverity] ?? 0)) {\n    overallSeverity = itemSeverity;\n  }\n\n  if (!success) {\n    failedCount += 1;\n    const errMsg = item.error || 'Unknown fetch or parse error';\n    failedApis.push({ apiName, error: errMsg });\n    plainLines.push(`- [ERROR] ${apiName}: ${errMsg} (not billed)`);\n    slackLines.push(`• *[ERROR] ${apiName}* — ${errMsg} _(not billed)_`);\n    continue;\n  }\n\n  const b = Number(item.breakingCount || 0);\n  const d = Number(item.deprecationCount || 0);\n  const nb = Number(item.nonBreakingCount || 0);\n  breakingCount += b;\n  deprecationCount += d;\n  nonBreakingCount += nb;\n  if (item.changedFromPreviousHash === true) {\n    driftedCount += 1;\n  }\n\n  const shortHash = typeof item.snapshotHash === 'string' ? item.snapshotHash.slice(0, 12) : 'n/a';\n  snapshotHashes.push({\n    apiName,\n    mode: item.mode || 'snapshot',\n    specFormat: item.specFormat || 'unknown',\n    snapshotHash: item.snapshotHash || null,\n    changedFromPreviousHash: item.changedFromPreviousHash ?? null,\n  });\n\n  const headerPlain = `- [${itemSeverity}] ${apiName} (${item.mode || 'snapshot'}, ${item.specFormat || 'spec'}, hash: ${shortHash}): ${item.summary || 'Checked'}`;\n  const headerSlack = `• *\\`${itemSeverity}\\` ${apiName}* (${item.mode || 'snapshot'} | \\`${shortHash}\\`) — ${item.summary || 'Checked'}`;\n  plainLines.push(headerPlain);\n  slackLines.push(headerSlack);\n\n  const changes = Array.isArray(item.changes) ? item.changes : [];\n  const highlighted = changes.filter((c) => c && (c.category === 'BREAKING' || c.category === 'DEPRECATION')).slice(0, 10);\n\n  for (const ch of highlighted) {\n    const prefix = ch.category === 'BREAKING' ? 'BREAKING' : 'DEPRECATION';\n    const hint = ch.migrationHint ? ` | Hint: ${ch.migrationHint}` : '';\n    plainLines.push(`    * ${prefix} [${ch.severity || 'HIGH'}] ${ch.method || ''} ${ch.path || ''} (${ch.changeType || 'CHANGE'} @ ${ch.location || 'root'})${hint}`);\n    slackLines.push(`    - _${prefix}_ *${ch.method || ''} ${ch.path || ''}* (\\`${ch.changeType || 'CHANGE'}\\`)${hint}`);\n  }\n\n  const remaining = changes.filter((c) => c && (c.category === 'BREAKING' || c.category === 'DEPRECATION')).length - highlighted.length;\n  if (remaining > 0) {\n    plainLines.push(`    * ...and ${remaining} more breaking/deprecation change(s).`);\n    slackLines.push(`    - _...and ${remaining} more breaking/deprecation change(s)._`);\n  }\n}\n\nconst checkedAt = rawItems.find((i) => i.checkedAt)?.checkedAt || new Date().toISOString();\nconst alertableCount = breakingCount + deprecationCount + driftedCount;\n\nconst executiveDigest = [\n  `OpenAPI Contract Drift Digest (${checkedAt})`,\n  `Overall Severity: ${overallSeverity} | APIs Checked: ${rawItems.length} | Drifted: ${driftedCount} | Failed: ${failedCount}`,\n  `Changes: BREAKING=${breakingCount}, DEPRECATION=${deprecationCount}, NON_BREAKING=${nonBreakingCount}`,\n  '',\n  ...(plainLines.length > 0 ? plainLines : ['- No API specifications returned for this run.']),\n].join('\\n');\n\nconst slackMarkdown = [\n  `*OpenAPI Contract Drift Digest* (${checkedAt})`,\n  `*Severity:* \\`${overallSeverity}\\` | *APIs:* ${rawItems.length} | *Breaking:* *${breakingCount}* | *Deprecations:* *${deprecationCount}* | *Snapshot Drift:* *${driftedCount}* | *Non-breaking:* ${nonBreakingCount} | *Failed:* ${failedCount}`,\n  '',\n  ...(slackLines.length > 0 ? slackLines : ['• _No API specifications returned for this run._']),\n].join('\\n');\n\nreturn [\n  {\n    json: {\n      checkedAt,\n      totalApis: rawItems.length,\n      overallSeverity,\n      breakingCount,\n      deprecationCount,\n      nonBreakingCount,\n      failedCount,\n      driftedCount,\n      alertableCount,\n      hasActionableDrift: breakingCount > 0 || deprecationCount > 0 || driftedCount > 0,\n      snapshotHashes,\n      failedApis,\n      executiveDigest,\n      slackMarkdown,\n    },\n  },\n];"
       },
       "id": "code-classify-contract-drift",
       "name": "Classify Contract Drift and Build Digest",
@@ -148,6 +148,15 @@
                 "type": "number",
                 "operation": "gt"
               }
+            },
+            {
+              "id": "cond-drifted-gt-zero",
+              "leftValue": "={{ $json.driftedCount }}",
+              "rightValue": 0,
+              "operator": {
+                "type": "number",
+                "operation": "gt"
+              }
             }
           ],
           "combinator": "or"
@@ -176,7 +185,13 @@
             {
               "id": "alert-openapi-subject",
               "name": "alertSubject",
-              "value": "={{ '[' + $json.overallSeverity + '] OpenAPI Drift Alert — ' + $json.breakingCount + ' breaking, ' + $json.deprecationCount + ' deprecation(s)' }}",
+              "value": "={{ '[' + $json.overallSeverity + '] OpenAPI Drift Alert — ' + $json.breakingCount + ' breaking, ' + $json.deprecationCount + ' deprecation(s), ' + $json.driftedCount + ' snapshot drift(s)' }}",
+              "type": "string"
+            },
+            {
+              "id": "alert-openapi-reason",
+              "name": "triggerRule",
+              "value": "breakingCount > 0 || deprecationCount > 0 || driftedCount > 0 (Diff mode & Snapshot drift)",
               "type": "string"
             },
             {
@@ -189,6 +204,12 @@
               "id": "alert-openapi-deprecations",
               "name": "deprecationCount",
               "value": "={{ $json.deprecationCount }}",
+              "type": "number"
+            },
+            {
+              "id": "alert-openapi-drifted",
+              "name": "driftedCount",
+              "value": "={{ $json.driftedCount }}",
               "type": "number"
             },
             {
