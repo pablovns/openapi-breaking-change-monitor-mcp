@@ -1,0 +1,360 @@
+{
+  "name": "OpenAPI Breaking-Change Monitor & Contract Drift Alert",
+  "nodes": [
+    {
+      "parameters": {
+        "content": "## Setup & Credentials Guide\n\n1. **Apify API Credential:** On **Query OpenAPI Monitor on Apify**, create an **HTTP Header Auth** credential with:\n   - **Header Name:** `Authorization`\n   - **Value:** `Bearer YOUR_APIFY_API_TOKEN`\n2. **Watchlist Configuration:** Edit **Define Monitored OpenAPI Watchlist** (`actorId`: `pablovns~openapi-breaking-change-monitor`). Each item in `comparisons` supports:\n   - **Diff mode:** `baselineUrl` + `currentUrl` (or inline `baselineSpec` + `currentSpec` in JSON/YAML)\n   - **Snapshot mode:** only `currentUrl` + optional `previousSnapshotHash` (SHA-256) to detect drift incrementally\n3. **Downstream Channels:** Connect Slack, Email, Jira, or Linear to **Format Breaking-Change Alert**, and Postgres, Google Sheets, or Notion to **Log Clean API Contract Audit** to persist each `snapshotHash`.\n4. **Activate Schedule:** Toggle active for automated daily contract checks.\n\n*Zero hardcoded tokens, personal credential IDs, or tracking/affiliate links are included in this workflow.*",
+        "height": 420,
+        "width": 540
+      },
+      "id": "sticky-openapi-setup",
+      "name": "Setup & Credentials Guide",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        180,
+        -40
+      ]
+    },
+    {
+      "parameters": {
+        "content": "## Severity Classification & Alert Routing\n\n**Classify Contract Drift and Build Digest** inspects every dataset item returned by Apify (including failed fetches cleanly) and summarizes:\n- **CRITICAL / HIGH (`BREAKING`):** Removed endpoints or `2xx` statuses, new required params/body fields, tightened auth, removed response fields, incompatible type/enum/constraint changes\n- **MEDIUM (`DEPRECATION`):** Operations, parameters, or schema properties flagged `deprecated: true`\n- **LOW (`NON_BREAKING`):** New endpoints, optional fields/params, `info.version` bumps\n- **Snapshot SHA-256:** Captures `snapshotHash` + `changedFromPreviousHash` per API\n\n**Branch Logic (`breakingCount > 0 || deprecationCount > 0`):**\n- **True → Format Breaking-Change Alert:** Outputs Slack Markdown + plain-text Executive Digest containing `migrationHint` per change.\n- **False → Log Clean API Contract Audit:** Records timestamped audit evidence and latest `snapshotHashes` even when no breaking drift occurred.",
+        "height": 420,
+        "width": 540
+      },
+      "id": "sticky-openapi-routing",
+      "name": "Severity Classification & Alert Routing",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        860,
+        -40
+      ]
+    },
+    {
+      "parameters": {
+        "rule": {
+          "interval": [
+            {
+              "field": "days",
+              "daysInterval": 1
+            }
+          ]
+        }
+      },
+      "id": "trigger-daily-openapi",
+      "name": "Daily OpenAPI Contract Schedule",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.2,
+      "position": [
+        200,
+        480
+      ]
+    },
+    {
+      "parameters": {
+        "assignments": {
+          "assignments": [
+            {
+              "id": "config-openapi-actor-id",
+              "name": "actorId",
+              "value": "pablovns~openapi-breaking-change-monitor",
+              "type": "string"
+            },
+            {
+              "id": "config-openapi-timeout",
+              "name": "timeoutMs",
+              "value": 12000,
+              "type": "number"
+            },
+            {
+              "id": "config-openapi-comparisons",
+              "name": "comparisons",
+              "value": "={{ [{ name: 'Petstore Public API (Snapshot)', currentUrl: 'https://petstore3.swagger.io/api/v3/openapi.json' }, { name: 'Example Partner API (Diff Template)', baselineUrl: 'https://example.com/specs/partner-v1.yaml', currentUrl: 'https://example.com/specs/partner-v2.yaml' }] }}",
+              "type": "array"
+            }
+          ]
+        },
+        "options": {}
+      },
+      "id": "set-openapi-watchlist",
+      "name": "Define Monitored OpenAPI Watchlist",
+      "type": "n8n-nodes-base.set",
+      "typeVersion": 3.4,
+      "position": [
+        440,
+        480
+      ]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "={{ 'https://api.apify.com/v2/acts/' + $json.actorId + '/run-sync-get-dataset-items' }}",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ comparisons: $json.comparisons, timeoutMs: $json.timeoutMs }) }}",
+        "options": {
+          "timeout": 90000
+        }
+      },
+      "id": "http-query-openapi-monitor",
+      "name": "Query OpenAPI Monitor on Apify",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        680,
+        480
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "const rawItems = $input.all().flatMap((entry) => (Array.isArray(entry.json) ? entry.json : [entry.json])).filter((item) => item && typeof item === 'object' && Object.keys(item).length > 0);\n\nconst severityRank = {\n  NONE: 0,\n  LOW: 1,\n  MEDIUM: 2,\n  HIGH: 3,\n  CRITICAL: 4,\n};\n\nlet overallSeverity = 'NONE';\nlet breakingCount = 0;\nlet deprecationCount = 0;\nlet nonBreakingCount = 0;\nlet failedCount = 0;\nlet driftedCount = 0;\n\nconst snapshotHashes = [];\nconst plainLines = [];\nconst slackLines = [];\nconst failedApis = [];\n\nfor (const item of rawItems) {\n  const apiName = item.apiName || 'unnamed-api';\n  const success = item.success !== false;\n  const itemSeverity = typeof item.severity === 'string' ? item.severity.toUpperCase() : 'NONE';\n\n  if ((severityRank[itemSeverity] ?? 0) > (severityRank[overallSeverity] ?? 0)) {\n    overallSeverity = itemSeverity;\n  }\n\n  if (!success) {\n    failedCount += 1;\n    const errMsg = item.error || 'Unknown fetch or parse error';\n    failedApis.push({ apiName, error: errMsg });\n    plainLines.push(`- [ERROR] ${apiName}: ${errMsg} (not billed)`);\n    slackLines.push(`• *[ERROR] ${apiName}* — ${errMsg} _(not billed)_`);\n    continue;\n  }\n\n  const b = Number(item.breakingCount || 0);\n  const d = Number(item.deprecationCount || 0);\n  const nb = Number(item.nonBreakingCount || 0);\n  breakingCount += b;\n  deprecationCount += d;\n  nonBreakingCount += nb;\n  if (item.changedFromPreviousHash === true) {\n    driftedCount += 1;\n  }\n\n  const shortHash = typeof item.snapshotHash === 'string' ? item.snapshotHash.slice(0, 12) : 'n/a';\n  snapshotHashes.push({\n    apiName,\n    mode: item.mode || 'snapshot',\n    specFormat: item.specFormat || 'unknown',\n    snapshotHash: item.snapshotHash || null,\n    changedFromPreviousHash: item.changedFromPreviousHash ?? null,\n  });\n\n  const headerPlain = `- [${itemSeverity}] ${apiName} (${item.mode || 'snapshot'}, ${item.specFormat || 'spec'}, hash: ${shortHash}): ${item.summary || 'Checked'}`;\n  const headerSlack = `• *\\`${itemSeverity}\\` ${apiName}* (${item.mode || 'snapshot'} | \\`${shortHash}\\`) — ${item.summary || 'Checked'}`;\n  plainLines.push(headerPlain);\n  slackLines.push(headerSlack);\n\n  const changes = Array.isArray(item.changes) ? item.changes : [];\n  const highlighted = changes.filter((c) => c && (c.category === 'BREAKING' || c.category === 'DEPRECATION')).slice(0, 10);\n\n  for (const ch of highlighted) {\n    const prefix = ch.category === 'BREAKING' ? 'BREAKING' : 'DEPRECATION';\n    const hint = ch.migrationHint ? ` | Hint: ${ch.migrationHint}` : '';\n    plainLines.push(`    * ${prefix} [${ch.severity || 'HIGH'}] ${ch.method || ''} ${ch.path || ''} (${ch.changeType || 'CHANGE'} @ ${ch.location || 'root'})${hint}`);\n    slackLines.push(`    - _${prefix}_ *${ch.method || ''} ${ch.path || ''}* (\\`${ch.changeType || 'CHANGE'}\\`)${hint}`);\n  }\n\n  const remaining = changes.filter((c) => c && (c.category === 'BREAKING' || c.category === 'DEPRECATION')).length - highlighted.length;\n  if (remaining > 0) {\n    plainLines.push(`    * ...and ${remaining} more breaking/deprecation change(s).`);\n    slackLines.push(`    - _...and ${remaining} more breaking/deprecation change(s)._`);\n  }\n}\n\nconst checkedAt = rawItems.find((i) => i.checkedAt)?.checkedAt || new Date().toISOString();\nconst alertableCount = breakingCount + deprecationCount;\n\nconst executiveDigest = [\n  `OpenAPI Contract Drift Digest (${checkedAt})`,\n  `Overall Severity: ${overallSeverity} | APIs Checked: ${rawItems.length} | Drifted: ${driftedCount} | Failed: ${failedCount}`,\n  `Changes: BREAKING=${breakingCount}, DEPRECATION=${deprecationCount}, NON_BREAKING=${nonBreakingCount}`,\n  '',\n  ...(plainLines.length > 0 ? plainLines : ['- No API specifications returned for this run.']),\n].join('\\n');\n\nconst slackMarkdown = [\n  `*OpenAPI Contract Drift Digest* (${checkedAt})`,\n  `*Severity:* \\`${overallSeverity}\\` | *APIs:* ${rawItems.length} | *Breaking:* *${breakingCount}* | *Deprecations:* *${deprecationCount}* | *Non-breaking:* ${nonBreakingCount} | *Failed:* ${failedCount}`,\n  '',\n  ...(slackLines.length > 0 ? slackLines : ['• _No API specifications returned for this run._']),\n].join('\\n');\n\nreturn [\n  {\n    json: {\n      checkedAt,\n      totalApis: rawItems.length,\n      overallSeverity,\n      breakingCount,\n      deprecationCount,\n      nonBreakingCount,\n      failedCount,\n      driftedCount,\n      alertableCount,\n      hasActionableDrift: breakingCount > 0 || deprecationCount > 0,\n      snapshotHashes,\n      failedApis,\n      executiveDigest,\n      slackMarkdown,\n    },\n  },\n];"
+      },
+      "id": "code-classify-contract-drift",
+      "name": "Classify Contract Drift and Build Digest",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        920,
+        480
+      ]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "cond-breaking-gt-zero",
+              "leftValue": "={{ $json.breakingCount }}",
+              "rightValue": 0,
+              "operator": {
+                "type": "number",
+                "operation": "gt"
+              }
+            },
+            {
+              "id": "cond-deprecation-gt-zero",
+              "leftValue": "={{ $json.deprecationCount }}",
+              "rightValue": 0,
+              "operator": {
+                "type": "number",
+                "operation": "gt"
+              }
+            }
+          ],
+          "combinator": "or"
+        },
+        "options": {}
+      },
+      "id": "if-route-breaking-or-deprecation",
+      "name": "Route Breaking Changes or Deprecations",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [
+        1160,
+        480
+      ]
+    },
+    {
+      "parameters": {
+        "assignments": {
+          "assignments": [
+            {
+              "id": "alert-openapi-severity",
+              "name": "severity",
+              "value": "={{ $json.overallSeverity }}",
+              "type": "string"
+            },
+            {
+              "id": "alert-openapi-subject",
+              "name": "alertSubject",
+              "value": "={{ '[' + $json.overallSeverity + '] OpenAPI Drift Alert — ' + $json.breakingCount + ' breaking, ' + $json.deprecationCount + ' deprecation(s)' }}",
+              "type": "string"
+            },
+            {
+              "id": "alert-openapi-breaking",
+              "name": "breakingCount",
+              "value": "={{ $json.breakingCount }}",
+              "type": "number"
+            },
+            {
+              "id": "alert-openapi-deprecations",
+              "name": "deprecationCount",
+              "value": "={{ $json.deprecationCount }}",
+              "type": "number"
+            },
+            {
+              "id": "alert-openapi-slack",
+              "name": "slackMarkdown",
+              "value": "={{ $json.slackMarkdown }}",
+              "type": "string"
+            },
+            {
+              "id": "alert-openapi-digest",
+              "name": "executiveDigest",
+              "value": "={{ $json.executiveDigest }}",
+              "type": "string"
+            },
+            {
+              "id": "alert-openapi-hashes",
+              "name": "snapshotHashes",
+              "value": "={{ $json.snapshotHashes }}",
+              "type": "array"
+            },
+            {
+              "id": "alert-openapi-checked-at",
+              "name": "checkedAt",
+              "value": "={{ $json.checkedAt }}",
+              "type": "string"
+            }
+          ]
+        },
+        "options": {}
+      },
+      "id": "set-breaking-alert",
+      "name": "Format Breaking-Change Alert",
+      "type": "n8n-nodes-base.set",
+      "typeVersion": 3.4,
+      "position": [
+        1420,
+        380
+      ]
+    },
+    {
+      "parameters": {
+        "assignments": {
+          "assignments": [
+            {
+              "id": "clean-openapi-status",
+              "name": "auditStatus",
+              "value": "={{ $json.failedCount > 0 ? 'CLEAN_WITH_FETCH_ERRORS' : ($json.nonBreakingCount > 0 ? 'NON_BREAKING_UPDATES_ONLY' : 'CLEAN_NO_CONTRACT_DRIFT') }}",
+              "type": "string"
+            },
+            {
+              "id": "clean-openapi-severity",
+              "name": "overallSeverity",
+              "value": "={{ $json.overallSeverity }}",
+              "type": "string"
+            },
+            {
+              "id": "clean-openapi-total",
+              "name": "totalApis",
+              "value": "={{ $json.totalApis }}",
+              "type": "number"
+            },
+            {
+              "id": "clean-openapi-non-breaking",
+              "name": "nonBreakingCount",
+              "value": "={{ $json.nonBreakingCount }}",
+              "type": "number"
+            },
+            {
+              "id": "clean-openapi-hashes",
+              "name": "snapshotHashes",
+              "value": "={{ $json.snapshotHashes }}",
+              "type": "array"
+            },
+            {
+              "id": "clean-openapi-summary",
+              "name": "auditSummary",
+              "value": "={{ $json.executiveDigest }}",
+              "type": "string"
+            },
+            {
+              "id": "clean-openapi-checked-at",
+              "name": "checkedAt",
+              "value": "={{ $json.checkedAt }}",
+              "type": "string"
+            }
+          ]
+        },
+        "options": {}
+      },
+      "id": "set-clean-audit-log",
+      "name": "Log Clean API Contract Audit",
+      "type": "n8n-nodes-base.set",
+      "typeVersion": 3.4,
+      "position": [
+        1420,
+        580
+      ]
+    }
+  ],
+  "connections": {
+    "Daily OpenAPI Contract Schedule": {
+      "main": [
+        [
+          {
+            "node": "Define Monitored OpenAPI Watchlist",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Define Monitored OpenAPI Watchlist": {
+      "main": [
+        [
+          {
+            "node": "Query OpenAPI Monitor on Apify",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Query OpenAPI Monitor on Apify": {
+      "main": [
+        [
+          {
+            "node": "Classify Contract Drift and Build Digest",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Classify Contract Drift and Build Digest": {
+      "main": [
+        [
+          {
+            "node": "Route Breaking Changes or Deprecations",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Route Breaking Changes or Deprecations": {
+      "main": [
+        [
+          {
+            "node": "Format Breaking-Change Alert",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Log Clean API Contract Audit",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "active": false,
+  "settings": {
+    "executionOrder": "v1"
+  },
+  "tags": []
+}
